@@ -1,0 +1,190 @@
+namespace vena
+
+// One Bridge per call to vena_run. Only the reactor thread uses this context.
+// Python keeps the listener and wake socket alive until the reactor returns.
+priv extern service Bridge {
+    fn before_wait(ctx: u64) = "vena_before_wait"
+    fn after_wait(ctx: u64) -> i32 = "vena_after_wait"
+    fn invoke(ctx: u64, route: u32, token: u64, raw: [u8], captures: [u32],
+              query: [u8], headers: [u8], body: [u8], method: [u8], path: [u8]) -> i32 = "vena_invoke"
+    fn pending(ctx: u64) -> u64 = "vena_pending"
+    fn completed(ctx: u64) -> u64 = "vena_completed"
+    fn size(ctx: u64, field: u32) -> u64 = "vena_size"
+    fn copy(ctx: u64, field: u32, mut dst: [u8]) = "vena_copy"
+    fn discard(ctx: u64) = "vena_discard"
+    fn report(ctx: u64, message: [u8]) = "vena_report"
+}
+
+priv fn data(ctx: u64, field: u32) -> std.bytes.Bytes needs { Bridge } {
+    let n = Bridge.size(ctx, field)
+    let buf = std.bytes.Bytes.zeroed(n)
+    if n > 0 { Bridge.copy(ctx, field, mut buf.slice_mut(0, n)) }
+    buf
+}
+
+priv fn response(ctx: u64) -> http.Outcome needs { Bridge } {
+    defer Bridge.discard(ctx)
+    let code = Bridge.size(ctx, 0)
+    if code < 200 || code > 599 {
+        return .Reply(http.Response.status_json(500))
+    }
+    let body = data(ctx, 1)
+    let mime = if Bridge.size(ctx, 2) == 0 {
+        "application/json"
+    } else {
+        std.bytes.Bytes.into_str(move data(ctx, 2)) ?? "application/octet-stream"
+    }
+    let headers = if Bridge.size(ctx, 3) == 0 {
+        ""
+    } else {
+        std.bytes.Bytes.into_str(move data(ctx, 3)) ?? ""
+    }
+    .Reply(http.Response {
+        status: code.to_u16(), content_type: move mime, headers: move headers,
+        body: .Bytes(body.into_vec()),
+    })
+}
+
+// Only spans selected by Blood's parser are exposed to the Python handler.
+// A subsequent pipelined request can share rx, so never pass rx itself to Python.
+priv fn invoke(ctx: u64, req: http.Request, token: u64) -> bool needs { Bridge } {
+    let spans: [u32; 32] = [0u32; 32]
+    let count = req.param_count.to_u64()
+    for i in 0u64..count {
+        spans[2 * i] = req.params[i].off
+        spans[2 * i + 1] = req.params[i].len
+    }
+    let h = req.head.headers
+    let headers = req.rx.view_range(h.off.to_u64(), h.off.to_u64() + h.len.to_u64())
+    Bridge.invoke(ctx, req.route_id, token, req.rx, spans[..2 * count], req.query(),
+                  headers, req.body_bytes(), http.method_name(req.method()), req.path()) == 1
+}
+
+// One line per Python callable, in tuple order. The first character selects
+// synchronous dispatch (S) or the asynchronous worker lane (A).
+priv fn register(mut b: http.RouterBuilder, table: [u8]) fails { http.RouteConflict } {
+    let at: u64 = 0
+    let id: u32 = 0
+    while at < table.len() {
+        let start = at
+        let end = std.bytes.next_line(table, mut at)
+        let split = std.bytes.find_byte(table, start, end, 32)
+        if split <= start + 1 || split == end || (table[start] != 65 && table[start] != 83) {
+            fail .InvalidPattern { index: id.to_u64(), path: "", reason: "invalid route record" }
+        }
+        let verb = std.bytes.to_str(table[start + 1..split]) ?? ""
+        let path = std.bytes.to_str(table[split + 1..end]) ?? ""
+        let .Some(method) = http.derive.method_named(verb) else {
+            fail .InvalidPattern { index: id.to_u64(), path, reason: "unknown method" }
+        }
+        if table[start] == 65 {
+            b.add_with_plan(method, path, id, .Worker {})?
+        } else {
+            b.add(method, path, id)?
+        }
+        id += 1
+    }
+}
+
+priv layer Routes(ctx: u64, table: str): http.Exchange needs { Bridge } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut b, table)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.match_status == 405 { return .Reply(http.Response.wrong_method_json(req.allow)) }
+        if req.route_id == http.NO_ROUTE { return .Reply(http.Response.status_json(404)) }
+        if !invoke(ctx, req, 0) { return .Reply(http.Response.status_json(500)) }
+        response(ctx)
+    }
+}
+
+// The asyncio thread wakes our poller via the socketpair. Use the complete
+// generation + slot token so late results cannot reach a recycled connection.
+priv layer AsyncLane(ctx: u64, limit: u64): http.WorkerLane needs { Bridge } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { false }
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    fn claim_reactor(_id: u64, move wake: http.OffloadWake) -> bool {
+        wake.release()
+        true
+    }
+    fn release_reactor(_id: u64) {}
+    fn in_flight() -> u64 { Bridge.pending(ctx) }
+
+    fn try_submit(_id: u64, conn: http.ConnId, _meta: http.RequestMeta,
+                  move req: http.Request, move _body: http.CompletedBody)
+        -> Result<(), (http.Overloaded, http.Request)> {
+        let n = Bridge.pending(ctx)
+        if n >= limit || !invoke(ctx, req, conn.raw()) {
+            return .Err((http.Overloaded { in_flight: n, max_in_flight: limit, retry_after_secs: .Some(1) }, move req))
+        }
+        .Ok(())
+    }
+
+    fn drain_into(_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let before = out.len()
+        loop {
+            let token = Bridge.completed(ctx)
+            if token == 0 { break }
+            let conn = http.ConnId { slot: (token & 0xffff_ffffu64).to_u32(), gen: (token >> 32).to_u32() }
+            out.push(http.OffloadResult<http.Outcome> { conn, value: response(ctx) })
+        }
+        out.len() - before
+    }
+}
+
+priv fn serve(router: http.Router, ctx: u64, listener: i32, signal_fd: i32, slots: u64, max_body: u64, drain_ms: u64)
+    needs { Bridge, http.Exchange, http.WorkerLane, http.SseHub, http.PipeLane,
+            std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let config = http.Config { max_body, queue_at_cap: true }
+    let transport = http.SocketTransport { listener }
+    let reactor = http.Reactor.open(config, listener, slots)?
+    let rid = reactor.id()
+    let session = http.ExchangeSession.new()
+    defer session.close()
+    defer http.SseHub.release_reactor(rid)
+    defer http.WorkerLane.release_reactor(rid)
+    defer reactor.close_sockets(transport)
+    defer reactor.release_pipe_lane()
+    let wake = std.os.from_raw(signal_fd)
+    defer { let _ = std.os.into_raw(move wake) }
+    reactor.watch_signal_fd(wake.borrow())?
+    defer reactor.unwatch_signal_fd(wake.borrow())
+    let clock = http.DateCache.new()
+    while !reactor.is_drained() {
+        Bridge.before_wait(ctx)
+        reactor.wait(std.sys.Clock.now() / 1_000_000u64)?
+        let stop = Bridge.after_wait(ctx)
+        let now = clock.now()
+        if stop != 0 && !reactor.is_draining() {
+            reactor.begin_drain_sockets(transport, now.ms, drain_ms)
+        }
+        reactor.dispatch_exchange_sockets(transport, router, session, now)?
+    }
+}
+
+@export("vena_run")
+pub fn run(ctx: u64, listener: i32, signal_fd: i32, spec: [u8], slots: u64,
+           max_body: u64, concurrency: u64, drain_ms: u64) -> i32 {
+    let table = std.bytes.to_str(spec) ?? ""
+    provide { std.sys.Host, Bridge, Routes(ctx, table), AsyncLane(ctx, concurrency),
+              http.SseHub.None, http.PipeLane.None } {
+        let router = try { http.compile_exchange()? } catch {
+            err => {
+                Bridge.report(ctx, "Route error: ${err}")
+                return -1
+            },
+        }
+        try {
+            serve(router, ctx, listener, signal_fd, slots, max_body, drain_ms)?
+            1
+        } catch {
+            err => {
+                Bridge.report(ctx, "${err}")
+                -1
+            },
+        }
+    }
+}

@@ -1,0 +1,6 @@
+include native/*.blood native/package.lock native/*.c
+recursive-include tests *.py
+recursive-include examples *.py
+recursive-include benchmarks *.py
+include benchmarks/results.json
+include benchmarks/README.md .python-version

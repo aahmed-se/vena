@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vena-api"
+version = "0.1.0"
+description = "Typed Python APIs on the Blood HTTP reactor"
+readme = "README.md"
+license-files = ["licenses/blood/*"]
+requires-python = ">=3.15"
+dependencies = ["pydantic>=2.14,<3"]
+
+[project.scripts]
+vena = "vena.__main__:main"
+
+[project.optional-dependencies]
+bench = ["fastapi>=0.139", "uvicorn[standard]>=0.51"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["vena.Body"]

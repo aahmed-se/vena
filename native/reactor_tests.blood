@@ -1,0 +1,27 @@
+namespace vena
+
+test "route indices follow Python registration order" {
+    let b = http.RouterBuilder.new()
+    register(mut b, b"SGET /users/{id}\nAPOST /users\nSGET /users/current\n")?
+    let router = b.compile()?
+    let captures: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let .Found { index, param_count } = router.match_bytes(.Get, b"/users/77", mut captures) else { assert false; return }
+    assert index == 0
+    assert param_count == 1
+    assert captures[0].len == 2
+    let .Found { index: other, .. } = router.match_bytes(.Post, b"/users", mut captures) else { assert false; return }
+    assert other == 1
+    let .Found { index: current, .. } = router.match_bytes(.Head, b"/users/current", mut captures) else { assert false; return }
+    assert current == 2
+}
+
+test "bad route records are errors" {
+    for spec in ["bad", "AUNKNOWN /x", "XGET /valid", "SGET no-leading-slash"] {
+        let b = http.RouterBuilder.new()
+        let refused = try {
+            register(mut b, spec)?
+            false
+        } catch { http.RouteConflict.InvalidPattern { .. } => true, other => fail other }
+        assert refused
+    }
+}
