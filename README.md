@@ -10,9 +10,14 @@ server and runs without ASGI or Uvicorn.
 
 ## Vena vs FastAPI
 
-[![Watch the 30-second Vena vs FastAPI benchmark](benchmarks/cover.jpg)](https://github.com/aahmed-se/vena/raw/refs/heads/main/benchmarks/vena-vs-fastapi.mp4)
+<a href="https://raw.githubusercontent.com/aahmed-se/vena/main/benchmarks/vena-vs-fastapi.mp4">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="benchmarks/cover.jpg">
+    <img src="benchmarks/preview.webp" alt="Vena vs FastAPI. Throughput and p95 latency across four HTTP workloads. Click to download the video with sound." width="960">
+  </picture>
+</a>
 
-[Watch or download the MP4](https://github.com/aahmed-se/vena/raw/refs/heads/main/benchmarks/vena-vs-fastapi.mp4) · [Method and results](benchmarks/README.md) · [Raw measurements](benchmarks/results.json)
+[Download the 30-second video with sound (1080p MP4)](https://raw.githubusercontent.com/aahmed-se/vena/main/benchmarks/vena-vs-fastapi.mp4) · [Method and results](benchmarks/README.md) · [Raw measurements](benchmarks/results.json)
 
 In four HTTP/1.1 loopback tests on Apple Silicon, Vena handled **2.78× to 4.51×**
 as many requests per second as FastAPI with Uvicorn and httptools. Both used
