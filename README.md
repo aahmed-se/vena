@@ -8,6 +8,19 @@ serialize results and generate OpenAPI 3.1.
 This is an experimental first release for local development. It has its own HTTP
 server and runs without ASGI or Uvicorn.
 
+## Vena vs FastAPI
+
+[![Watch the 30-second Vena vs FastAPI benchmark](benchmarks/cover.jpg)](https://github.com/aahmed-se/vena/raw/refs/heads/main/benchmarks/vena-vs-fastapi.mp4)
+
+[Watch or download the MP4](https://github.com/aahmed-se/vena/raw/refs/heads/main/benchmarks/vena-vs-fastapi.mp4) · [Method and results](benchmarks/README.md) · [Raw measurements](benchmarks/results.json)
+
+In four HTTP/1.1 loopback tests on Apple Silicon, Vena handled **2.78× to 4.51×**
+as many requests per second as FastAPI with Uvicorn and httptools. Both used
+CPython 3.15.3 and uvloop. The video shows medians from three rounds with 32
+keep-alive clients. These short tests measure the full server stacks on one
+machine. Applications that wait on databases or external services may perform
+differently.
+
 ## Run the example
 
 Install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24),
